@@ -12,11 +12,13 @@ enum Command {
   NULL = 0;
   SET = 1;
   DEL = 2;
+  SNAPSHOT_END = 3;
 }
 
 message ReplicationStreamConnectionRequest {
   string id = 1;
   uint64 offset = 2;
+  string history_id = 3;
 }
 
 message ReplicationStreamConnectionResponse {
@@ -25,4 +27,6 @@ message ReplicationStreamConnectionResponse {
   string value = 3;
   uint64 offset = 4;
   bool snapshot = 5;
+  // Identifies the leader history installed by SNAPSHOT_END.
+  string history_id = 6;
 }

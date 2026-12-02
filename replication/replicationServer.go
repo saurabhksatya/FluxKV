@@ -5,27 +5,21 @@ import (
 	"fluxKV/replication/proto"
 	"fluxKV/utils"
 	"net"
-	"sync"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 type Server struct {
 	proto.UnimplementedReplicateServiceServer
 
-	db       *internal.DataStore
-	mu       sync.Mutex
-	replicas map[string]proto.ReplicateService_ReplicationConnectServer
+	db *internal.DataStore
 
 	grpc *grpc.Server
 }
 
 func NewReplicationServer(db *internal.DataStore) *Server {
 	return &Server{
-		db:       db,
-		replicas: make(map[string]proto.ReplicateService_ReplicationConnectServer),
+		db: db,
 	}
 }
 
@@ -34,68 +28,41 @@ func (s *Server) ReplicationConnect(stream proto.ReplicateService_ReplicationCon
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.replicas[data.Id] = stream
-	s.mu.Unlock()
-	utils.Logger.Info("Replica connected: %s with Offset %d", data.Id, data.Offset)
+	cursor := internal.Cursor{HistoryID: data.HistoryId, Offset: data.Offset}
+	utils.Logger.Info("Replica connected: %s with offset %d", data.Id, data.Offset)
+	defer utils.Logger.Info("Replica disconnected: %s", data.Id)
 
-	defer func() {
-		s.mu.Lock()
-		delete(s.replicas, data.Id)
-		s.mu.Unlock()
-		utils.Logger.Info("Replica disconnected: %s", data.Id)
-	}()
-
-	s.db.OffsetManager.Mutex.RLock()
-	oldestOffset := s.db.OffsetManager.Offsets.Front()
-	if oldestOffset != nil && oldestOffset.Value.(internal.OperationStructure).Offset < data.Offset {
-		s.db.OffsetManager.Mutex.RUnlock()
-		// Snapshot and return here
-		return status.Error(codes.OutOfRange, "offset out of range")
-	}
-
-	for element := s.db.OffsetManager.Offsets.Front(); element != nil; element = element.Next() {
-		value := element.Value.(internal.OperationStructure)
-		if value.Offset > data.Offset {
-			cmd := &proto.ReplicationStreamConnectionResponse{
-				Op:       value.Operation,
-				Key:      value.Key,
-				Value:    value.Value,
-				Offset:   value.Offset,
-				Snapshot: false,
+	for {
+		batch := s.db.ReadReplication(cursor)
+		if batch.Snapshot != nil {
+			for key, value := range batch.Snapshot {
+				if err := stream.Send(&proto.ReplicationStreamConnectionResponse{
+					Op: proto.Command_SET, Key: key, Value: value, Snapshot: true, Offset: batch.Cursor.Offset,
+				}); err != nil {
+					return err
+				}
 			}
-			if err := stream.Send(cmd); err != nil {
-				s.db.OffsetManager.Mutex.RUnlock()
+			if err := stream.Send(&proto.ReplicationStreamConnectionResponse{
+				Op: proto.Command_SNAPSHOT_END, Snapshot: true, Offset: batch.Cursor.Offset, HistoryId: batch.Cursor.HistoryID,
+			}); err != nil {
 				return err
 			}
 		}
-	}
-	s.db.OffsetManager.Mutex.RUnlock()
-
-	<-stream.Context().Done()
-	return stream.Context().Err()
-}
-
-func (s *Server) Broadcast(operation *internal.OperationStructure) {
-	cmd := &proto.ReplicationStreamConnectionResponse{
-		Op:       operation.Operation,
-		Key:      operation.Key,
-		Value:    operation.Value,
-		Offset:   operation.Offset,
-		Snapshot: false,
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for id, stream := range s.replicas {
-		if err := stream.Send(cmd); err != nil {
-			utils.Logger.Error("Broadcast error: %s for replica id: %s", err, id)
-			delete(s.replicas, id)
+		for _, op := range batch.Operations {
+			if err := stream.Send(&proto.ReplicationStreamConnectionResponse{
+				Op: op.Operation, Key: op.Key, Value: op.Value, Offset: op.Offset,
+			}); err != nil {
+				return err
+			}
+		}
+		cursor = batch.Cursor
+		select {
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		case <-batch.Changed:
 		}
 	}
 }
-
 func (s *Server) Start(addr string) error {
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {

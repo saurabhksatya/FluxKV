@@ -24,9 +24,10 @@ const (
 type Command int32
 
 const (
-	Command_NULL Command = 0
-	Command_SET  Command = 1
-	Command_DEL  Command = 2
+	Command_NULL         Command = 0
+	Command_SET          Command = 1
+	Command_DEL          Command = 2
+	Command_SNAPSHOT_END Command = 3
 )
 
 // Enum value maps for Command.
@@ -35,11 +36,13 @@ var (
 		0: "NULL",
 		1: "SET",
 		2: "DEL",
+		3: "SNAPSHOT_END",
 	}
 	Command_value = map[string]int32{
-		"NULL": 0,
-		"SET":  1,
-		"DEL":  2,
+		"NULL":         0,
+		"SET":          1,
+		"DEL":          2,
+		"SNAPSHOT_END": 3,
 	}
 )
 
@@ -74,6 +77,7 @@ type ReplicationStreamConnectionRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	Offset        uint64                 `protobuf:"varint,2,opt,name=offset,proto3" json:"offset,omitempty"`
+	HistoryId     string                 `protobuf:"bytes,3,opt,name=history_id,json=historyId,proto3" json:"history_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -122,13 +126,22 @@ func (x *ReplicationStreamConnectionRequest) GetOffset() uint64 {
 	return 0
 }
 
+func (x *ReplicationStreamConnectionRequest) GetHistoryId() string {
+	if x != nil {
+		return x.HistoryId
+	}
+	return ""
+}
+
 type ReplicationStreamConnectionResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Op            Command                `protobuf:"varint,1,opt,name=Op,proto3,enum=replication.Command" json:"Op,omitempty"`
-	Key           string                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
-	Value         string                 `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
-	Offset        uint64                 `protobuf:"varint,4,opt,name=offset,proto3" json:"offset,omitempty"`
-	Snapshot      bool                   `protobuf:"varint,5,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Op       Command                `protobuf:"varint,1,opt,name=Op,proto3,enum=replication.Command" json:"Op,omitempty"`
+	Key      string                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	Value    string                 `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
+	Offset   uint64                 `protobuf:"varint,4,opt,name=offset,proto3" json:"offset,omitempty"`
+	Snapshot bool                   `protobuf:"varint,5,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
+	// Identifies the leader history installed by SNAPSHOT_END.
+	HistoryId     string `protobuf:"bytes,6,opt,name=history_id,json=historyId,proto3" json:"history_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -198,24 +211,36 @@ func (x *ReplicationStreamConnectionResponse) GetSnapshot() bool {
 	return false
 }
 
+func (x *ReplicationStreamConnectionResponse) GetHistoryId() string {
+	if x != nil {
+		return x.HistoryId
+	}
+	return ""
+}
+
 var File_replication_proto_replication_proto protoreflect.FileDescriptor
 
 const file_replication_proto_replication_proto_rawDesc = "" +
 	"\n" +
-	"#replication/proto/replication.proto\x12\vreplication\"L\n" +
+	"#replication/proto/replication.proto\x12\vreplication\"k\n" +
 	"\"ReplicationStreamConnectionRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
-	"\x06offset\x18\x02 \x01(\x04R\x06offset\"\xa7\x01\n" +
+	"\x06offset\x18\x02 \x01(\x04R\x06offset\x12\x1d\n" +
+	"\n" +
+	"history_id\x18\x03 \x01(\tR\thistoryId\"\xc6\x01\n" +
 	"#ReplicationStreamConnectionResponse\x12$\n" +
 	"\x02Op\x18\x01 \x01(\x0e2\x14.replication.CommandR\x02Op\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x03 \x01(\tR\x05value\x12\x16\n" +
 	"\x06offset\x18\x04 \x01(\x04R\x06offset\x12\x1a\n" +
-	"\bsnapshot\x18\x05 \x01(\bR\bsnapshot*%\n" +
+	"\bsnapshot\x18\x05 \x01(\bR\bsnapshot\x12\x1d\n" +
+	"\n" +
+	"history_id\x18\x06 \x01(\tR\thistoryId*7\n" +
 	"\aCommand\x12\b\n" +
 	"\x04NULL\x10\x00\x12\a\n" +
 	"\x03SET\x10\x01\x12\a\n" +
-	"\x03DEL\x10\x022\x8f\x01\n" +
+	"\x03DEL\x10\x02\x12\x10\n" +
+	"\fSNAPSHOT_END\x10\x032\x8f\x01\n" +
 	"\x10ReplicateService\x12{\n" +
 	"\x12ReplicationConnect\x12/.replication.ReplicationStreamConnectionRequest\x1a0.replication.ReplicationStreamConnectionResponse(\x010\x01B\x1aZ\x18fluxKV/replication/protob\x06proto3"
 

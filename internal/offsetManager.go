@@ -2,54 +2,87 @@ package internal
 
 import (
 	"container/list"
+	"crypto/rand"
 	"fluxKV/replication/proto"
-	"fluxKV/utils"
-	"sync"
+	"maps"
 )
 
 const MAX_OFFSET_LEN = 100
 
 type OperationStructure struct {
-	Operation proto.Command
-	Key       string
-	Value     string
+	Operation  proto.Command
+	Key, Value string
+	Offset     uint64
+}
+
+// A cursor belongs to one lifetime of the in-memory leader.
+type Cursor struct {
+	HistoryID string
 	Offset    uint64
 }
 
-type OffsetManager struct {
-	Mutex       sync.RWMutex
-	Offset      uint64
-	Offsets     *list.List
-	OffsetQueue chan OperationStructure
-	Enabled     bool
+// Accessed under DataStore.mu together with the corresponding keys.
+type offsetManager struct {
+	cursor  Cursor
+	history *list.List
+	changed chan struct{}
 }
 
-func NewOffsetManager(enabled bool) *OffsetManager {
-	return &OffsetManager{
-		Mutex:       sync.RWMutex{},
-		Offset:      0,
-		OffsetQueue: make(chan OperationStructure, MAX_OFFSET_LEN),
-		Offsets:     list.New(),
-		Enabled:     enabled,
+func newOffsetManager(leader bool) offsetManager {
+	if !leader {
+		return offsetManager{}
+	}
+	return offsetManager{
+		cursor:  Cursor{HistoryID: rand.Text()},
+		history: list.New(),
 	}
 }
 
-func (manager *OffsetManager) AddOffset(operation OperationStructure) {
-	if !manager.Enabled {
+func (m *offsetManager) record(op OperationStructure) {
+	if m.history == nil {
 		return
 	}
-	manager.Mutex.Lock()
-	defer manager.Mutex.Unlock()
-	switch operation.Operation {
-	case proto.Command_SET, proto.Command_DEL:
-		if manager.Offsets.Len() > MAX_OFFSET_LEN {
-			manager.Offsets.Remove(manager.Offsets.Front())
-		}
-		operation.Offset = manager.Offset + 1
-		manager.Offsets.PushBack(operation)
-		manager.Offset++
-	default:
-		utils.Logger.Fatal("%s", "Invalid operation type.")
+	m.cursor.Offset++
+	op.Offset = m.cursor.Offset
+	if m.history.Len() == MAX_OFFSET_LEN {
+		m.history.Remove(m.history.Front())
 	}
-	return
+	m.history.PushBack(op)
+	if m.changed != nil {
+		close(m.changed)
+		m.changed = nil
+	}
+}
+
+type ReplicationBatch struct {
+	Cursor     Cursor
+	Snapshot   map[string]string
+	Operations []OperationStructure
+	Changed    <-chan struct{}
+}
+
+// ReadReplication copies a consistent batch before any network I/O. Changed
+// wakes the stream even if a write arrives before it starts waiting.
+func (db *DataStore) ReadReplication(from Cursor) ReplicationBatch {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	m := &db.offsets
+	if m.changed == nil {
+		m.changed = make(chan struct{})
+	}
+	batch := ReplicationBatch{Cursor: m.cursor, Changed: m.changed}
+	if from.HistoryID != m.cursor.HistoryID || from.Offset > m.cursor.Offset ||
+		m.cursor.Offset-from.Offset > uint64(m.history.Len()) {
+		batch.Snapshot = maps.Clone(db.data)
+		return batch
+	}
+	if from.Offset < m.cursor.Offset {
+		for e := m.history.Front(); e != nil; e = e.Next() {
+			op := e.Value.(OperationStructure)
+			if op.Offset > from.Offset {
+				batch.Operations = append(batch.Operations, op)
+			}
+		}
+	}
+	return batch
 }

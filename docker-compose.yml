@@ -3,39 +3,36 @@ services:
     build: .
     image: fluxkv
     pull_policy: never
-    container_name: fluxkv-main
     environment:
       - SERVER_ID=server1
     volumes:
+      - server1-data:/app/data
       - ./config.docker.yaml:/app/config.yaml
     ports:
       - "8000:8000"
-      - "9000:9000"
 
   server2:
     image: fluxkv
     pull_policy: never
-    container_name: fluxkv-replica1
     environment:
       - SERVER_ID=server2
     volumes:
+      - server2-data:/app/data
       - ./config.docker.yaml:/app/config.yaml
     ports:
       - "8001:8000"
-      - "9001:9000"
-    depends_on:
-      - server1
-  
+
   server3:
     image: fluxkv
     pull_policy: never
-    container_name: fluxkv-replica2
     environment:
       - SERVER_ID=server3
     volumes:
+      - server3-data:/app/data
       - ./config.docker.yaml:/app/config.yaml
     ports:
       - "8002:8000"
-      - "9002:9000"
-    depends_on:
-      - server1
+volumes:
+  server1-data:
+  server2-data:
+  server3-data:

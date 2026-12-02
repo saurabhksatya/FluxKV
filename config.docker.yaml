@@ -1,17 +1,16 @@
+shard_count: 16
+replicas_per_shard: 2
+data_dir: data
 server:
   - id: server1
-    role: main
-    listen: "0.0.0.0:8000"
-    grpc_listen: "0.0.0.0:9000"
+    listen: 0.0.0.0:8000
+    peer_listen: 0.0.0.0:9000
+    peer_addr: server1:9000
   - id: server2
-    role: replica
-    listen: "0.0.0.0:8000"
-    grpc_listen: "0.0.0.0:9000"
-    main_addr: "server1:9000"
+    listen: 0.0.0.0:8000
+    peer_listen: 0.0.0.0:9000
+    peer_addr: server2:9000
   - id: server3
-    role: replica
-    listen: "0.0.0.0:8000"
-    grpc_listen: "0.0.0.0:9000"
-    main_addr: "server1:9000"
-
-replication_factor: 2
+    listen: 0.0.0.0:8000
+    peer_listen: 0.0.0.0:9000
+    peer_addr: server3:9000

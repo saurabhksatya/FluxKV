@@ -2,8 +2,10 @@ package commands
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/process"
@@ -12,11 +14,18 @@ import (
 type InfoCommand struct{}
 
 var (
+	infoMu    sync.Mutex
 	startTime = time.Now()
 	proc, _   = process.NewProcess(int32(os.Getpid()))
 )
 
 func (i *InfoCommand) execute(ctx *ctxInterface, cmd []string) {
+	WriteInfo(ctx.Conn, ctx.DB.Size(), "role:master\r\n")
+}
+
+func WriteInfo(conn io.Writer, keys int, replicationInfo string) {
+	infoMu.Lock()
+	defer infoMu.Unlock()
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 
@@ -53,17 +62,18 @@ func (i *InfoCommand) execute(ctx *ctxInterface, cmd []string) {
 			"runtime_goroutines:%d\r\n"+
 			"\r\n"+
 			"# Replication\r\n"+
-			"role:master\r\n",
+			"%s",
 		int64(time.Since(startTime).Seconds()),
 		mem.Alloc,
 		float64(mem.Alloc)/(1024*1024),
 		rss,
 		float64(rss)/(1024*1024),
-		ctx.DB.Size(),
+		keys,
 		cpuPercent,
 		runtime.NumCPU(),
 		runtime.NumGoroutine(),
+		replicationInfo,
 	)
 
-	fmt.Fprintf(ctx.Conn, "$%d\r\n%s\r\n", len(info), info)
+	fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(info), info)
 }
