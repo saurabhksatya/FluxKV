@@ -55,7 +55,7 @@ func Open(cfg *configuration.Config, self *configuration.Server) (*Cluster, erro
 				return nil, fmt.Errorf("existing voter state unavailable: %w", err)
 			}
 		}
-		g, err := newGroup(path, c.identity, self.ID, id, members, c.rpc)
+		g, err := newGroup(path, c.identity, self.ID, id, members, c.preferred[id], c.rpc)
 		if err != nil {
 			return nil, err
 		}

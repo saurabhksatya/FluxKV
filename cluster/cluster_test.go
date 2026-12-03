@@ -116,22 +116,21 @@ func TestPartitionFailoverAndRecovery(t *testing.T) {
 	}
 	isolated.Store("")
 	deadline := time.Now().Add(8 * time.Second)
+	preferred := nodes[old].preferred[0]
+	current := slices.IndexFunc(cfg.Servers, func(s configuration.Server) bool { return s.ID == preferred })
 	for {
 		g := nodes[old].groups[0]
 		g.mu.Lock()
 		caught := g.Base > 0 && g.data["key"] == fmt.Sprint(compactEvery)
 		g.mu.Unlock()
-		if caught {
+		_, leaders, _ := nodes[current].Stats()
+		if caught && slices.Equal(leaders, []int{0}) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("isolated replica failed to install snapshot")
+			t.Fatalf("recovery incomplete, snapshot caught up %v, preferred leader %s reports %v", caught, preferred, leaders)
 		}
 		time.Sleep(20 * time.Millisecond)
-	}
-	current := leader(-1)
-	if _, leaders, followers := nodes[old].Stats(); len(leaders) != 0 || !slices.Equal(followers, []int{0}) {
-		t.Fatalf("rejoined node reports leaders %v, followers %v", leaders, followers)
 	}
 	stop[current]()
 	stop[current] = nil
@@ -171,21 +170,131 @@ func TestPlacementAndReplicaCount(t *testing.T) {
 	count++
 	c := newTopology(&cfg)
 	leaders := map[string]bool{}
+	preferred := map[string]int{}
 	for i, group := range a.groups {
 		if len(group) != 2 || group[0] == group[1] || !slices.Equal(group, b.groups[i]) || !slices.Equal(group, c.groups[i][:2]) {
 			t.Fatalf("inconsistent shard %d: %v %v %v", i, group, b.groups[i], c.groups[i])
 		}
 		leaders[group[0]] = true
+		if a.preferred[i] != b.preferred[i] || !slices.Contains(group, a.preferred[i]) {
+			t.Fatalf("inconsistent preferred leader for shard %d: %s, %s", i, a.preferred[i], b.preferred[i])
+		}
+		preferred[a.preferred[i]]++
 	}
 	if len(leaders) != 4 {
 		t.Fatalf("leader placement %v", leaders)
+	}
+	for _, s := range cfg.Servers {
+		if preferred[s.ID] != 16 {
+			t.Fatalf("unbalanced preferred leaders: %v", preferred)
+		}
+	}
+}
+
+func TestLeadershipRebalancesAfterRestart(t *testing.T) {
+	replicas := 2
+	cfg := configuration.Config{ReplicasPerShard: &replicas, ShardCount: 13, DataDir: t.TempDir()}
+	listeners := make([]net.Listener, 3)
+	for i := range listeners {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		listeners[i] = l
+		cfg.Servers = append(cfg.Servers, configuration.Server{ID: fmt.Sprint(i), PeerAddr: l.Addr().String()})
+	}
+	nodes := make([]*Cluster, len(listeners))
+	start := func(i int, l net.Listener) func() {
+		c, err := Open(&cfg, &cfg.Servers[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes[i] = c
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); c.Serve(ctx, l) }()
+		stop := func() { cancel(); <-done }
+		t.Cleanup(stop)
+		return stop
+	}
+	stopFirst := start(0, listeners[0])
+	start(1, listeners[1])
+	start(2, listeners[2])
+
+	waitForLeaders := func(firstOnline int) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for {
+			leaders := make([]string, cfg.ShardCount)
+			count := 0
+			for _, c := range nodes[firstOnline:] {
+				_, local, _ := c.Stats()
+				for _, shard := range local {
+					leaders[shard] = c.node
+					count++
+				}
+			}
+			if count == cfg.ShardCount {
+				if firstOnline == 0 && slices.Equal(leaders, nodes[0].preferred) {
+					return
+				}
+				if firstOnline > 0 && !slices.Contains(leaders, "") {
+					return
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("leaders %v, preferred %v, first online server %d", leaders, nodes[0].preferred, firstOnline)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	waitForLeaders(0)
+	stopFirst()
+	waitForLeaders(1)
+	keys := make(map[int]string)
+	for i := 0; len(keys) < cfg.ShardCount; i++ {
+		key := fmt.Sprintf("key%d", i)
+		keys[nodes[1].shard(key)] = key
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	for _, key := range keys {
+		if r := nodes[1].Execute(ctx, []string{"SET", key, "during failover"}); r.Error != "" {
+			t.Fatal(r.Error)
+		}
+	}
+	l, err := net.Listen("tcp", cfg.Servers[0].PeerAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(0, l)
+	waitForLeaders(0)
+	ctx, cancel = context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	for _, key := range keys {
+		if r := nodes[0].Execute(ctx, []string{"GET", key}); r.Error != "" || !r.Found || r.Value != "during failover" {
+			t.Fatalf("read %s after rebalance: %+v", key, r)
+		}
+	}
+}
+
+func TestPreferredLeadersReassignForConstrainedShard(t *testing.T) {
+	groups := [][]string{{"a", "b"}, {"c", "d"}, {"a", "c"}, {"a", "c"}}
+	preferred := preferredLeaders(groups, []string{"a", "b", "c", "d"})
+	seen := make(map[string]bool)
+	for shard, node := range preferred {
+		if seen[node] || !slices.Contains(groups[shard], node) {
+			t.Fatalf("expected one shard per eligible node, got %v", preferred)
+		}
+		seen[node] = true
 	}
 }
 
 func TestVoteSurvivesRestartAndRejectsStaleLog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "shard")
 	open := func() *group {
-		g, err := newGroup(path, "test", "b", 0, []string{"a", "b", "c"}, nil)
+		g, err := newGroup(path, "test", "b", 0, []string{"a", "b", "c"}, "a", nil)
 		if err != nil {
 			t.Fatal(err)
 		}

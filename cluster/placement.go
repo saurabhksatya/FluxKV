@@ -9,9 +9,10 @@ import (
 )
 
 type topology struct {
-	groups   [][]string
-	peers    map[string]string
-	identity string
+	groups    [][]string
+	preferred []string
+	peers     map[string]string
+	identity  string
 }
 
 func newTopology(cfg *configuration.Config) topology {
@@ -43,7 +44,66 @@ func newTopology(cfg *configuration.Config) topology {
 		})
 		t.groups[shard] = append([]string(nil), ids[:1+*cfg.ReplicasPerShard]...)
 	}
+	t.preferred = preferredLeaders(t.groups, ids)
 	return t
+}
+
+// Balance leadership within the fixed voter sets. An assigned shard can move
+// to another voter to make room for a shard with fewer placement options.
+func preferredLeaders(groups [][]string, ids []string) []string {
+	preferred := make([]string, len(groups))
+	assignedShards := make(map[string][]int, len(ids))
+	for shard, members := range groups {
+		minLoad := len(groups)
+		for _, id := range ids {
+			minLoad = min(minLoad, len(assignedShards[id]))
+		}
+		queue := append([]string(nil), members...)
+		incoming := make(map[string]int, len(ids))
+		for _, id := range members {
+			incoming[id] = shard
+		}
+		best := members[0]
+		for _, id := range members[1:] {
+			if len(assignedShards[id]) < len(assignedShards[best]) {
+				best = id
+			}
+		}
+		// Follow possible reassignments until reaching the lightest load.
+		for i := 0; i < len(queue) && len(assignedShards[best]) > minLoad; i++ {
+			id := queue[i]
+			for _, assigned := range assignedShards[id] {
+				for _, voter := range groups[assigned] {
+					if _, seen := incoming[voter]; !seen {
+						incoming[voter] = assigned
+						queue = append(queue, voter)
+						if len(assignedShards[voter]) < len(assignedShards[best]) {
+							best = voter
+						}
+					}
+				}
+			}
+		}
+		// Apply the moves in reverse order to free a voter for the new shard.
+		for id := best; ; {
+			assigned := incoming[id]
+			previous := preferred[assigned]
+			preferred[assigned] = id
+			assignedShards[id] = append(assignedShards[id], assigned)
+			if assigned == shard {
+				break
+			}
+			shards := assignedShards[previous]
+			for i, candidate := range shards {
+				if candidate == assigned {
+					assignedShards[previous] = append(shards[:i], shards[i+1:]...)
+					break
+				}
+			}
+			id = previous
+		}
+	}
+	return preferred
 }
 
 func hash(s string) uint64 { sum := sha256.Sum256([]byte(s)); return binary.BigEndian.Uint64(sum[:8]) }

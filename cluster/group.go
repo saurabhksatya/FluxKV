@@ -27,6 +27,7 @@ type message struct {
 	Kind, Identity, From         string
 	Shard                        int
 	Term, Prev, PrevTerm, Commit uint64
+	Handoff                      bool
 	Entries                      []entry
 	Snapshot                     map[string]string
 	Args                         []string
@@ -44,6 +45,7 @@ type group struct {
 	diskState
 	path        string
 	members     []string
+	preferred   string
 	call        callFunc
 	data        map[string]string
 	leader      bool
@@ -57,14 +59,18 @@ type group struct {
 	pending     map[uint64]chan Result
 	wake        map[string]chan struct{}
 	failed      error
+
+	handoffOffered bool
+	handoffVoting  bool
+	nextHandoff    time.Time
 }
 
-func newGroup(path, identity, node string, id int, members []string, call callFunc) (*group, error) {
+func newGroup(path, identity, node string, id int, members []string, preferred string, call callFunc) (*group, error) {
 	d, err := load(path, identity, node, id)
 	if err != nil {
 		return nil, err
 	}
-	g := &group{diskState: d, path: path, members: members, call: call, data: maps.Clone(d.Data), pending: make(map[uint64]chan Result), wake: make(map[string]chan struct{})}
+	g := &group{diskState: d, path: path, members: members, preferred: preferred, call: call, data: maps.Clone(d.Data), pending: make(map[uint64]chan Result), wake: make(map[string]chan struct{})}
 	for i := d.Base + 1; i <= d.Commit; i++ {
 		apply(g.data, d.Log[i-d.Base-1].Args)
 	}
@@ -74,7 +80,7 @@ func newGroup(path, identity, node string, id int, members []string, call callFu
 		}
 	}
 	g.reset()
-	if members[0] == node {
+	if preferred == node {
 		g.deadline = time.Now().Add(electionMin / 2)
 	}
 	return g, nil
@@ -119,6 +125,8 @@ func (g *group) persist() bool {
 func (g *group) stepDown() {
 	g.leader = false
 	g.votes = 0
+	g.handoffOffered = false
+	g.handoffVoting = false
 	for i, ch := range g.pending {
 		ch <- Result{Error: "TRYAGAIN leadership changed; outcome unknown"}
 		delete(g.pending, i)
@@ -172,19 +180,25 @@ func (g *group) tick(ctx context.Context) {
 		return
 	}
 	if time.Now().Before(g.deadline) {
+		if g.handoffOffered && time.Since(g.lastContact) < electionMin && time.Now().After(g.nextHandoff) {
+			g.nextHandoff = time.Now().Add(2 * electionMin)
+			g.campaign(ctx, true, true)
+		}
 		return
 	}
-	g.campaign(ctx, true)
+	g.campaign(ctx, true, false)
 }
 
 // Check for a possible majority before increasing the durable term. An
 // isolated voter cannot repeatedly disrupt a working majority when it returns.
-func (g *group) campaign(ctx context.Context, preVote bool) {
+func (g *group) campaign(ctx context.Context, preVote, handoff bool) {
 	g.reset()
 	g.round++
 	round := g.round
 	g.votes = 1
+	g.handoffVoting = handoff
 	req := g.msg("pre-vote")
+	req.Handoff = handoff
 	if !preVote {
 		g.Term++
 		g.Vote = g.Node
@@ -195,7 +209,7 @@ func (g *group) campaign(ctx context.Context, preVote bool) {
 	}
 	if g.quorum() == 1 {
 		if preVote {
-			g.campaign(ctx, false)
+			g.campaign(ctx, false, false)
 		} else {
 			g.win()
 		}
@@ -220,10 +234,13 @@ func (g *group) askVote(ctx context.Context, peer string, req message, round uin
 	if g.failed != nil || !g.observe(r.Term) || g.Term != req.Term || g.round != round || g.votes == 0 || !r.OK {
 		return
 	}
+	if req.Handoff && (!g.handoffOffered || time.Since(g.lastContact) >= electionMin) {
+		return
+	}
 	g.votes++
 	if g.votes >= g.quorum() {
 		if req.Kind == "pre-vote" {
-			g.campaign(ctx, false)
+			g.campaign(ctx, false, false)
 		} else {
 			g.win()
 		}
@@ -299,7 +316,8 @@ func (g *group) receive(m message) reply {
 	lastTerm := g.termAt(last)
 	upToDate := m.PrevTerm > lastTerm || m.PrevTerm == lastTerm && m.Prev >= last
 	if m.Kind == "pre-vote" {
-		return reply{Term: g.Term, OK: upToDate && !g.leader && time.Since(g.lastContact) >= electionMin}
+		handoff := m.Handoff && m.From == g.preferred && m.Term == g.Term
+		return reply{Term: g.Term, OK: upToDate && (handoff || !g.leader && time.Since(g.lastContact) >= electionMin)}
 	}
 	if !g.observe(m.Term) {
 		return reply{Term: g.Term}
@@ -314,7 +332,12 @@ func (g *group) receive(m message) reply {
 		}
 	case "append", "snapshot":
 		g.lastContact = time.Now()
-		g.stepDown()
+		// Keep a handoff pre-vote running while the current leader replicates.
+		// Observing a higher term cancels it in observe.
+		if !g.handoffVoting {
+			g.stepDown()
+		}
+		g.handoffOffered = false
 		g.reset()
 		if m.Kind == "snapshot" {
 			if m.Prev > g.Commit {
@@ -370,6 +393,7 @@ func (g *group) receive(m message) reply {
 			g.persist()
 		}
 		r.OK = g.failed == nil
+		g.handoffOffered = r.OK && m.Handoff && g.Node == g.preferred && m.From != g.Node && r.Match == g.last()
 	}
 	return r
 }
@@ -393,6 +417,9 @@ func (g *group) replicate(ctx context.Context, peer string) {
 		end := min(g.last(), req.Prev+64)
 		req.Entries = slices.Clone(g.Log[req.Prev-g.Base : end-g.Base])
 		req.Commit = g.Commit
+		// Offer leadership once the replacement has had time to stabilize
+		// and this append brings the preferred voter up to the end of the log.
+		req.Handoff = peer == g.preferred && end == g.last() && time.Since(g.elected) >= electionMin
 	}
 	g.mu.Unlock()
 	r, err := g.call(ctx, peer, req)

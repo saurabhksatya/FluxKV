@@ -217,7 +217,24 @@ func (c *scenarioCluster) api(token string) http.HandlerFunc {
 
 var modes = []string{"mixed", "hot", "late", "partition", "write"}
 
+const scenarioScript = "loadtest/scenarios.js"
+
 func scenario(ctx context.Context, mode string, serve bool) error {
+	script, err := filepath.Abs(scenarioScript)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(script); err != nil {
+		return fmt.Errorf("run the fixture from the repository root: %w", err)
+	}
+	var k6 string
+	if !serve {
+		k6, err = exec.LookPath("k6")
+		if err != nil {
+			return fmt.Errorf("k6 must be on PATH: %w", err)
+		}
+	}
+
 	dir, err := os.MkdirTemp("", "fluxkv-k6-")
 	if err != nil {
 		return err
@@ -250,14 +267,14 @@ func scenario(ctx context.Context, mode string, serve bool) error {
 	token := rand.Text()
 	api := httptest.NewServer(c.api(token))
 	defer api.Close()
-	args := []string{"run", "-e", "SCENARIO=" + mode, "-e", "FIXTURE=" + api.URL, "-e", "FIXTURE_TOKEN=" + token, "loadtest/scenarios.js"}
+	args := []string{"run", "-e", "SCENARIO=" + mode, "-e", "FIXTURE=" + api.URL, "-e", "FIXTURE_TOKEN=" + token}
 	if serve {
 		fmt.Println("From the repository root, run:")
-		fmt.Println("k6", strings.Join(args, " "))
+		fmt.Println("k6", strings.Join(args, " "), "./"+scenarioScript)
 		<-ctx.Done()
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, "k6", args...)
+	cmd := exec.CommandContext(ctx, k6, append(args, script)...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
